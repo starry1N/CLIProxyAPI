@@ -15,7 +15,7 @@ type codexRetryDoer func(*http.Request) (*http.Response, error)
 
 func (f codexRetryDoer) Do(r *http.Request) (*http.Response, error) { return f(r) }
 func TestCodexTransportRetries(t *testing.T) {
-	for _, count := range []int{1, 3, 4} {
+	for _, count := range []int{1, 2, 3, 4} {
 		t.Run(string(rune('0'+count)), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				req, _ := http.NewRequest("POST", "https://example.invalid", strings.NewReader("payload"))
@@ -24,6 +24,10 @@ func TestCodexTransportRetries(t *testing.T) {
 				start := time.Now()
 				r, e := DoCodexTransportRetry(codexRetryDoer(func(r *http.Request) (*http.Response, error) {
 					n++
+					expected := []time.Duration{0, time.Second, 4 * time.Second}[n-1]
+					if time.Since(start) != expected {
+						t.Fatalf("attempt %d at %v, want %v", n, time.Since(start), expected)
+					}
 					b, _ := io.ReadAll(r.Body)
 					if string(b) != "payload" || r.Header.Get("Authorization") != "synthetic" {
 						t.Fatal("replay changed")
@@ -33,7 +37,7 @@ func TestCodexTransportRetries(t *testing.T) {
 					}
 					return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
 				}), req)
-				if n != min(3, count) || time.Since(start) != time.Duration(n-1)*time.Second {
+				if n != min(3, count) || time.Since(start) != []time.Duration{0, time.Second, 4 * time.Second}[n-1] {
 					t.Fatal(n, time.Since(start))
 				}
 				if count > 3 {

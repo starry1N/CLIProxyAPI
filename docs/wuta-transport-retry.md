@@ -1,7 +1,8 @@
 # Wuta pre-response Codex HTTP retries
 
 The common Codex HTTP sender retries a replayable transport failure twice,
-waiting one second between attempts on the original credential and client.
+waiting one second before the first retry and three seconds before the second
+retry on the original credential and client.
 The retry applies before an HTTP response exists. EOF, unexpected EOF,
 connection reset/refusal, broken pipe and transport timeouts qualify.
 Cancellation, request deadline expiry, non-replayable bodies, HTTP responses
