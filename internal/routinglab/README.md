@@ -13,3 +13,31 @@ Use one Epoch per fixed eligible model and priority pool. Refresh takes normaliz
 In the fixed synthetic distribution test, A, B and C received 4991, 2292 and 2717 of 10000 picks. With alternating 9-to-1 and 10-to-1 vectors, B received 0 of 1000 picks with immediate updates and 91 with guarded updates. This stress case exercises Update directly. TestRefreshExpiry covers the Refresh wrapper separately.
 
 The bound-ID check exercises selector accounting only. Full session binding, queue admission, snapshot transport, identity resolution, sustained traffic and production latency remain untested.
+
+## Reset-aware replay
+
+Run with WUTA_TRACE set to the absolute path of a private trace and use
+`go test -count=1 -v -run TestReplay ./internal/routinglab`. Without the trace the test skips.
+The first eight rows are pairs of five-hour and weekly meters for four accounts.
+Each meter contains remaining percent, observation offset and reset offset in ms.
+Subsequent rows contain start offset in ms, latency in ms, opaque session and
+parent numbers, uncached input, cache reads, output and opaque model number.
+The trace stays outside Git.
+
+The replay repeats one day seven times at six four-hour offsets. Load scales
+cost only. Estimated units equal uncached input plus 0.1 times cache reads
+plus 5 times output. The baseline day consumes 50 aggregate weekly percentage
+points, with six times the percentage charged to five-hour windows. These
+are scenario assumptions, not a provider billing formula. All models share
+the same quota scope. A completion past a boundary opens a fresh simulated
+window. An expired meter remains unknown to the scorer until observed again.
+The 5m scenarios simulate fresher observations within valid windows only.
+
+The native selector handles free and bound picks. Sliding one-hour affinity,
+parent preference, two slots and one short wait reservation per account are
+approximations. Busy counts measure lack of immediately simulated capacity,
+not predicted HTTP errors. No full queue, transport retries, actual failed
+requests, external consumption or changed cache costs are replayed.
+The phases reuse one sample and are not independent trials. Compare the sum
+of unused weekly percentages across four accounts at their first resets.
+The maximum single value is the worst individual remainder across phases.
