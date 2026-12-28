@@ -85,7 +85,9 @@ func TestWindows(t *testing.T) {
 	}
 	base, samples := fixture()
 	for _, bad := range []Window{{}, win(math.NaN()), win(101), {Status: "pending_absent", Observed: now}, {Status: "active", Observed: now, Reset: now}, {Status: "active", Observed: now.Add(-16 * time.Minute)}} {
-		samples["A"] = Sample{Windows: []Window{bad}}
+		for id := range samples {
+			samples[id] = Sample{Windows: []Window{bad}}
+		}
 		if got, ok := Propose(now, "test", base, samples); ok || !maps.Equal(got, base) {
 			t.Fatal(got)
 		}
@@ -201,7 +203,7 @@ func TestRefreshExpiry(t *testing.T) {
 		t.Fatal("fresh snapshot ignored")
 	}
 	delete(samples, "B")
-	if got := e.Refresh(now.Add(time.Second), "test", base, samples, 0, true); !maps.Equal(got, base) {
+	if got := e.Refresh(now.Add(time.Second), "test", base, samples, 0, true); maps.Equal(got, base) {
 		t.Fatal("identity mismatch retained")
 	}
 }

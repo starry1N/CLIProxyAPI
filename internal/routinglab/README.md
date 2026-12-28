@@ -41,3 +41,28 @@ requests, external consumption or changed cache costs are replayed.
 The phases reuse one sample and are not independent trials. Compare the sum
 of unused weekly percentages across four accounts at their first resets.
 The maximum single value is the worst individual remainder across phases.
+
+## CPA runtime observations and independent fallback
+
+The runtime replay passes synthetic response headers through the existing CPA
+QuotaState.ObserveResponseHeadersForProvider and reads Signals and ObservedAt
+with RuntimeSample. It performs no HTTP query. A missing-header response preserves
+the prior observation. The replay still assumes every successful completion
+contains both windows. Real transport gaps and incomplete headers need integration
+validation. Scope is supplied explicitly from the existing normalized mapping.
+Malformed or incomplete windows degrade the account.
+
+Propose now gives each unknown account a neutral 50% quota estimate, a neutral
+reset factor and its known capacity factor. This is an experimental estimate,
+not a declaration of its real balance. All-unknown pools use static weights.
+The existing epoch guard remains unchanged, so proposals need not apply
+immediately. The native selector owns all allocation credits and reservations.
+
+The baseline replay modes explicitly retain pool-wide fallback for comparison.
+Only runtime uses independent fallback and the native header collector.
+Across six phase offsets the normal-cost scenario reduced all-pool fallback
+from 77.0% to 11.6%, while mean served requests fell from 9919.2 to 9903.5 of
+9940. Total unused weekly percentage points increased from 21.07 to 21.40.
+All four accounts received traffic in every scenario. These results do not
+establish higher utilization or better throughput. Runtime freshness alone
+does not fix affinity constraints, epoch resets or the scoring formula.

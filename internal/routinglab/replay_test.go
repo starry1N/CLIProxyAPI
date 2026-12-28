@@ -5,8 +5,10 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"io"
 	"math"
+	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -43,6 +45,22 @@ var period = [2]int64{18000000, 7 * dayMS}
 var names = [4]string{"A", "B", "C", "D"}
 
 func (e event) units() float64 { return float64(e.u) + .1*float64(e.h) + 5*float64(e.y) }
+
+// runtimeObservation exercises CPA's native passive header collector.
+func runtimeObservation(b acct) auth.QuotaState {
+	h := http.Header{}
+	obs := b.meters[0].obs
+	for k, m := range b.meters {
+		part := []string{"Primary", "Secondary"}[k]
+		prefix := "X-Codex-" + part + "-"
+		h.Set(prefix+"Used-Percent", fmt.Sprint(100-m.rem))
+		h.Set(prefix+"Window-Minutes", fmt.Sprint(period[k]/60000))
+		h.Set(prefix+"Reset-At", fmt.Sprint(now.Add(time.Duration(m.end)*time.Millisecond).Unix()))
+	}
+	var q auth.QuotaState
+	q.ObserveResponseHeadersForProvider("codex", h, now.Add(time.Duration(obs)*time.Millisecond))
+	return q
+}
 
 func replay(start [4]acct, trace []event, mode string, load float64, days int, refresh bool) (out stats) {
 	a := start
@@ -106,6 +124,9 @@ func replay(start [4]acct, trace []event, mode string, load float64, days int, r
 				}
 				mask |= 1 << i
 				base[names[i]] = 1
+				if strings.HasPrefix(mode, "runtime") {
+					s = RuntimeSample(runtimeObservation(*b), "codex_main", len(b.jobs), 2)
+				}
 				samples[names[i]] = s
 			}
 			// Simulate one hour of sliding affinity and parent preference.
@@ -151,6 +172,14 @@ func replay(start [4]acct, trace []event, mode string, load float64, days int, r
 					epochs[key] = ep
 				}
 				before := ep.since
+				if !strings.HasPrefix(mode, "runtime") {
+					for id := range base {
+						if _, ok := factor(clock, "codex_main", samples[id]); !ok {
+							samples = map[string]Sample{}
+							break
+						}
+					}
+				}
 				w = ep.Refresh(clock, "codex_main", base, samples, commits[key], true)
 				if ep.since != before {
 					commits[key] = 0
@@ -225,7 +254,7 @@ func TestReplay(t *testing.T) {
 		t.Fatal("empty trace")
 	}
 	for _, load := range []float64{0.75, 1, 1.5} {
-		for _, mode := range []string{"static", "balance", "pace", "balance5m", "pace5m"} {
+		for _, mode := range []string{"static", "balance", "pace", "balance5m", "pace5m", "runtime"} {
 			var served, unused, peak, fall, free, quota, busy float64
 			for phase := range 6 {
 				rotated := slices.Clone(trace)

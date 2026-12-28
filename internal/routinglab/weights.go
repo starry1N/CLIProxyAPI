@@ -64,24 +64,35 @@ func factor(now time.Time, model string, s Sample) (float64, bool) {
 	return math.Pow(max(.02, q), 1.5) * pace * capacity, true
 }
 
-// Propose preserves static weights for the entire pool on incomplete data.
+// Propose degrades incomplete accounts independently using a neutral quota estimate.
 func Propose(now time.Time, model string, base map[string]int64, samples map[string]Sample) (map[string]int64, bool) {
+	if model == "" {
+		return base, false
+	}
 	scores := map[string]float64{}
+	fresh := 0
 	peak, lo, hi := 0., math.Inf(1), 0.
 	for id, b := range base {
 		if b <= 0 {
 			continue
 		}
 		f, ok := factor(now, model, samples[id])
-		if !ok || model == "" {
-			return base, false
+		if !ok {
+			f = math.Pow(.5, 1.5)
+			sample := samples[id]
+			if sample.Limit > 0 && sample.Active >= 0 {
+				free := float64(max(0, sample.Limit-sample.Active)) / float64(sample.Limit)
+				f *= max(.01, free*free)
+			}
+		} else {
+			fresh++
 		}
 		scores[id] = float64(b) * f
 		peak = max(peak, scores[id])
 		lo = min(lo, f)
 		hi = max(hi, f)
 	}
-	if len(scores) == 0 {
+	if len(scores) == 0 || fresh == 0 {
 		return base, false
 	}
 	if lo == hi {
