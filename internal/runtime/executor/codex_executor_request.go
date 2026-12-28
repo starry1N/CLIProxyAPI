@@ -483,7 +483,7 @@ func doCodexRequestWithDoc(client httpfetch.Doer, req *http.Request, plainDoc *o
 func doCodexRequestWithRetryBuilder(client httpfetch.Doer, req *http.Request, buildPlain func(context.Context, string, string) (*http.Request, error), prepareHeaders func(*http.Request), responseReady func(*http.Response)) (*http.Response, error) {
 	alignCodexContentEncoding(req)
 	compressed := req.Header.Get("Content-Encoding") == "zstd"
-	resp, errDo := client.Do(req)
+	resp, errDo := helps.DoCodexTransportRetry(client, req)
 	if errDo != nil {
 		return nil, errDo
 	}
@@ -509,7 +509,7 @@ func doCodexRequestWithRetryBuilder(client httpfetch.Doer, req *http.Request, bu
 		prepareHeaders(plainReq)
 	}
 	alignCodexContentEncoding(plainReq)
-	resp, errDo = client.Do(plainReq)
+	resp, errDo = helps.DoCodexTransportRetry(client, plainReq)
 	if errDo != nil {
 		return nil, errDo
 	}
