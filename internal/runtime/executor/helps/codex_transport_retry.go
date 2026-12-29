@@ -15,7 +15,7 @@ import (
 // DoCodexTransportRetry retries only replayable pre-response transport failures.
 // It retains the prepared headers, body, client and credential for two retries, delayed by one and three seconds.
 func DoCodexTransportRetry(client httpfetch.Doer, req *http.Request) (*http.Response, error) {
-	current := req
+	current := req.Clone(req.Context())
 	for attempt := 0; ; attempt++ {
 		resp, err := client.Do(current)
 		if err == nil || resp != nil || attempt >= 2 || req.Context().Err() != nil || !codexTransientTransport(err) || (req.Body != nil && req.Body != http.NoBody && req.GetBody == nil) {
