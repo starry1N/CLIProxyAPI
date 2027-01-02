@@ -647,14 +647,15 @@ var closedDoneCh = func() chan struct{} {
 
 // Manager maintains a queue of usage records and delivers them to registered plugins.
 type Manager struct {
-	mu         sync.Mutex
-	cond       *sync.Cond
-	queue      []queueItem
-	started    bool
-	closed     bool
-	cancel     context.CancelFunc
-	done       chan struct{}
-	doneClosed bool
+	mu              sync.Mutex
+	cond            *sync.Cond
+	queue           []queueItem
+	started         bool
+	closed          bool
+	cancel          context.CancelFunc
+	done            chan struct{}
+	doneClosed      bool
+	localAccounting Plugin
 
 	queueSink Plugin
 	pluginsMu sync.RWMutex
@@ -757,6 +758,17 @@ func (m *Manager) Register(plugin Plugin) {
 	m.pluginsMu.Unlock()
 }
 
+// SetLocalAccounting attaches an in-memory consumer that runs before a record
+// is queued. It must return promptly and must not call back into the manager.
+func (m *Manager) SetLocalAccounting(sink Plugin) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.localAccounting = sink
+	m.mu.Unlock()
+}
+
 // SetQueueSink attaches the built-in transport for wire records. It forwards
 // late credential feedback even when usage statistics and plugins are disabled.
 func (m *Manager) SetQueueSink(sink Plugin) {
@@ -847,6 +859,9 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 	if m.closed {
 		m.mu.Unlock()
 		return
+	}
+	if m.localAccounting != nil && !record.Fail.StateOnly {
+		safeInvoke(m.localAccounting, ctx, record)
 	}
 	var workerCtx context.Context
 	startWorker := false

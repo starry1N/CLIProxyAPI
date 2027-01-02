@@ -1106,6 +1106,10 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			activeAuth = attemptActiveAuth
 			var attemptCtx context.Context
 			attemptCtx, cancelAttempt = context.WithCancel(parent)
+			if liveV3 != nil {
+				cancel, done := cancelAttempt, v3Begin(auth)
+				cancelAttempt = func() { cancel(); done() }
+			}
 			attemptCtx = pluginwire.WithAttempt(attemptCtx)
 			attemptCtx = m.withExecutionAuthRefresh(attemptCtx, executionAuthRefreshOptions{
 				ephemeral: ephemeralResult,

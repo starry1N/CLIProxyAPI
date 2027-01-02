@@ -31,6 +31,7 @@ type weightedReservation struct {
 	selectedEpoch   uint64
 	candidateIDs    []string
 	candidateEpochs []uint64
+	weights         []int64 // Effective V3 weights at reservation time.
 	total           int64
 	bound           bool
 	finished        bool
@@ -276,19 +277,16 @@ func (s *weightedPoolState) matches(route string, ids []string) bool {
 	return true
 }
 
-func (s *weightedPoolState) prepareWithVersions(weights []int64, versions []weightedAuthVersion) {
+func (s *weightedPoolState) prepareWithVersions(weights []int64, versions []weightedAuthVersion, fresh, bound bool) {
 	weightChanged := false
 	epochReplaced := false
 	for i, member := range s.members {
-		if member.weight != weights[i] {
-			weightChanged = true
-			break
-		}
+		weightChanged = weightChanged || member.weight != weights[i]
 		if member.regEpoch > 0 && versions[i].regEpoch > member.regEpoch {
 			epochReplaced = true
 		}
 	}
-	if weightChanged {
+	if weightChanged && !fresh {
 		s.generation++
 		s.inFlight = 0
 		for i := range s.members {
@@ -305,6 +303,9 @@ func (s *weightedPoolState) prepareWithVersions(weights []int64, versions []weig
 		s.inFlight = 0
 		var totalWeight int64
 		for i := range s.members {
+			if fresh && !bound {
+				s.members[i].weight = weights[i]
+			}
 			s.members[i].pending = 0
 			if s.members[i].regEpoch > 0 && versions[i].regEpoch > s.members[i].regEpoch {
 				s.members[i].current = 0
@@ -322,6 +323,9 @@ func (s *weightedPoolState) prepareWithVersions(weights []int64, versions []weig
 		return
 	}
 	for i := range s.members {
+		if fresh && !bound {
+			s.members[i].weight = weights[i]
+		}
 		if versions[i].regEpoch > s.members[i].regEpoch ||
 			(versions[i].regEpoch == s.members[i].regEpoch && versions[i].regGen > s.members[i].regGen) {
 			s.members[i].regEpoch = versions[i].regEpoch
@@ -355,11 +359,15 @@ func (s *WeightedRoundRobinSelector) reservePool(route string, available []*Auth
 
 func (s *WeightedRoundRobinSelector) reservePoolScoped(route string, priority int, transportClass string, available []*Auth, weights []int64, ids []string, authID string) (*Auth, *weightedReservation) {
 	dKey := dynamicWeightedPoolKey(route, priority, transportClass)
-	versions := extractWeightedAuthVersions(available, ids)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	fresh := useV3(available)
+	if fresh && authID == "" && len(ids) > 0 {
+		weights, ids = v3Weights(available, weights, ids)
+	}
+	versions := extractWeightedAuthVersions(available, ids)
 	if len(ids) > maxExactWeightedPoolMembers || s.largeStates[dKey] != nil {
-		return s.reserveDynamicPoolLocked(dKey, route, available, weights, ids, versions, authID)
+		return s.reserveDynamicPoolLocked(dKey, route, available, weights, ids, versions, authID, fresh)
 	}
 	key := weightedPoolDigest(route, ids)
 	if s.states == nil {
@@ -391,7 +399,7 @@ func (s *WeightedRoundRobinSelector) reservePoolScoped(route string, priority in
 		s.states[key] = state
 		s.stateCount++
 	} else {
-		state.prepareWithVersions(weights, versions)
+		state.prepareWithVersions(weights, versions, fresh, authID != "")
 	}
 	var picked *Auth
 	var pickedCurrent, total int64
@@ -404,7 +412,7 @@ func (s *WeightedRoundRobinSelector) reservePoolScoped(route string, priority in
 		if index == len(ids) || ids[index] != auth.ID || weights[index] <= 0 {
 			continue
 		}
-		total = saturatingAddInt64(total, weights[index])
+		total = saturatingAddInt64(total, state.members[index].weight)
 		if authID != "" && auth.ID != authID {
 			continue
 		}
@@ -420,14 +428,21 @@ func (s *WeightedRoundRobinSelector) reservePoolScoped(route string, priority in
 	}
 	// Bound traffic beyond the compensation window still keeps its credential,
 	// but must not create speculative credit that can starve concurrent picks.
-	if authID != "" && !state.boundChargeFits(pickedMember, total) {
+	if authID != "" && !state.boundChargeFits(pickedMember, total, nil) {
 		return picked, nil
 	}
-	state.adjustPending(pickedMember, total, false)
+	var reservedWeights []int64
+	if fresh {
+		reservedWeights = make([]int64, len(state.members))
+		for i, member := range state.members {
+			reservedWeights[i] = member.weight
+		}
+	}
+	state.adjustPending(pickedMember, total, reservedWeights, false)
 	state.inFlight++
 	return picked, &weightedReservation{
 		selector: s, state: state, generation: state.generation,
-		member: pickedMember, total: total, bound: authID != "",
+		member: pickedMember, total: total, weights: reservedWeights, bound: authID != "",
 	}
 }
 
@@ -468,7 +483,7 @@ func (s *WeightedRoundRobinSelector) evictOneLargePoolLocked() {
 	delete(s.largeStates, oldest)
 }
 
-func (s *WeightedRoundRobinSelector) reserveDynamicPoolLocked(dKey, route string, available []*Auth, weights []int64, ids []string, versions []weightedAuthVersion, authID string) (*Auth, *weightedReservation) {
+func (s *WeightedRoundRobinSelector) reserveDynamicPoolLocked(dKey, route string, available []*Auth, weights []int64, ids []string, versions []weightedAuthVersion, authID string, fresh bool) (*Auth, *weightedReservation) {
 	if s.largeStates == nil {
 		s.largeStates = make(map[string]*weightedPoolState)
 	}
@@ -492,7 +507,15 @@ func (s *WeightedRoundRobinSelector) reserveDynamicPoolLocked(dKey, route string
 		s.largeStates[dKey] = state
 		s.largeOrder = append(s.largeOrder, dKey)
 	}
-	state.syncDynamicMembers(ids, weights, versions)
+	if fresh && authID != "" {
+		weights = append([]int64(nil), weights...)
+		for i, id := range ids {
+			if index, ok := state.findMember(id); ok && state.members[index].regEpoch == versions[i].regEpoch {
+				weights[i] = state.members[index].weight
+			}
+		}
+	}
+	state.syncDynamicMembers(ids, weights, versions, fresh)
 
 	var picked *Auth
 	var pickedEpoch uint64
@@ -533,10 +556,14 @@ func (s *WeightedRoundRobinSelector) reserveDynamicPoolLocked(dKey, route string
 		}
 	}
 	fullTotalWeight := max(total, state.totalMemberWeight())
-	if authID != "" && !state.dynamicBoundChargeFits(candidateIDs, candidateEpochs, picked.ID, pickedEpoch, total, fullTotalWeight) {
+	if authID != "" && !state.dynamicBoundChargeFits(candidateIDs, candidateEpochs, picked.ID, pickedEpoch, total, fullTotalWeight, nil) {
 		return picked, nil
 	}
-	state.adjustDynamicPending(candidateIDs, candidateEpochs, picked.ID, pickedEpoch, total, false)
+	var reservedWeights []int64
+	if fresh {
+		reservedWeights = append([]int64(nil), weights...)
+	}
+	state.adjustDynamicPending(candidateIDs, candidateEpochs, picked.ID, pickedEpoch, total, reservedWeights, false)
 	state.inFlight++
 	return picked, &weightedReservation{
 		selector:        s,
@@ -546,6 +573,7 @@ func (s *WeightedRoundRobinSelector) reserveDynamicPoolLocked(dKey, route string
 		selectedEpoch:   pickedEpoch,
 		candidateIDs:    candidateIDs,
 		candidateEpochs: candidateEpochs,
+		weights:         reservedWeights,
 		total:           total,
 		bound:           authID != "",
 	}
@@ -575,7 +603,7 @@ func (s *weightedPoolState) totalMemberWeight() int64 {
 	return total
 }
 
-func (s *weightedPoolState) syncDynamicMembers(ids []string, weights []int64, versions []weightedAuthVersion) {
+func (s *weightedPoolState) syncDynamicMembers(ids []string, weights []int64, versions []weightedAuthVersion, fresh bool) {
 	if len(ids) > s.peak {
 		s.peak = len(ids)
 	}
@@ -586,7 +614,7 @@ func (s *weightedPoolState) syncDynamicMembers(ids []string, weights []int64, ve
 			break
 		}
 	}
-	if changed {
+	if changed && !fresh {
 		s.generation++
 		s.inFlight = 0
 		for i := range s.members {
@@ -667,14 +695,14 @@ func (s *weightedPoolState) pruneDynamicMembers(presentIDs []string) {
 	s.members = kept
 }
 
-func (s *weightedPoolState) adjustDynamicPending(ids []string, epochs []uint64, selectedID string, selectedEpoch uint64, subsetTotal int64, release bool) {
+func (s *weightedPoolState) adjustDynamicPending(ids []string, epochs []uint64, selectedID string, selectedEpoch uint64, subsetTotal int64, weights []int64, release bool) {
 	for i, id := range ids {
 		index, ok := s.findMemberWithEpoch(id, epochs[i])
 		if !ok {
 			continue
 		}
 		member := &s.members[index]
-		delta := member.weight
+		delta := reservationWeight(member.weight, weights, i)
 		if id == selectedID && epochs[i] == selectedEpoch {
 			delta -= subsetTotal
 		}
@@ -690,7 +718,7 @@ func (s *weightedPoolState) adjustDynamicPending(ids []string, epochs []uint64, 
 	}
 }
 
-func (s *weightedPoolState) dynamicBoundChargeFits(ids []string, epochs []uint64, selectedID string, selectedEpoch uint64, subsetTotal, fullTotalWeight int64) bool {
+func (s *weightedPoolState) dynamicBoundChargeFits(ids []string, epochs []uint64, selectedID string, selectedEpoch uint64, subsetTotal, fullTotalWeight int64, weights []int64) bool {
 	limit := int64(math.MaxInt64)
 	if fullTotalWeight <= math.MaxInt64/maxSmoothWeightedCreditRounds {
 		limit = fullTotalWeight * maxSmoothWeightedCreditRounds
@@ -701,7 +729,7 @@ func (s *weightedPoolState) dynamicBoundChargeFits(ids []string, epochs []uint64
 			continue
 		}
 		member := &s.members[index]
-		delta := member.weight
+		delta := reservationWeight(member.weight, weights, i)
 		if id == selectedID && epochs[i] == selectedEpoch {
 			delta -= subsetTotal
 		}
@@ -714,13 +742,13 @@ func (s *weightedPoolState) dynamicBoundChargeFits(ids []string, epochs []uint64
 	return true
 }
 
-func (s *weightedPoolState) chargeDynamic(ids []string, epochs []uint64, selectedID string, selectedEpoch uint64, subsetTotal int64, bound bool) {
+func (s *weightedPoolState) chargeDynamic(ids []string, epochs []uint64, selectedID string, selectedEpoch uint64, subsetTotal int64, weights []int64, bound bool) {
 	fullTotalWeight := max(subsetTotal, s.totalMemberWeight())
-	if !bound || s.dynamicBoundChargeFits(ids, epochs, selectedID, selectedEpoch, subsetTotal, fullTotalWeight) {
+	if !bound || s.dynamicBoundChargeFits(ids, epochs, selectedID, selectedEpoch, subsetTotal, fullTotalWeight, weights) {
 		for i, id := range ids {
 			if index, ok := s.findMemberWithEpoch(id, epochs[i]); ok {
 				member := &s.members[index]
-				member.current = saturatingAddInt64(member.current, member.weight)
+				member.current = saturatingAddInt64(member.current, reservationWeight(member.weight, weights, i))
 			}
 		}
 		if index, ok := s.findMemberWithEpoch(selectedID, selectedEpoch); ok {
@@ -806,10 +834,10 @@ func (r *weightedReservation) finish(committed bool) {
 		return
 	}
 	if r.state.dynamic {
-		r.state.adjustDynamicPending(r.candidateIDs, r.candidateEpochs, r.selectedID, r.selectedEpoch, r.total, true)
+		r.state.adjustDynamicPending(r.candidateIDs, r.candidateEpochs, r.selectedID, r.selectedEpoch, r.total, r.weights, true)
 		r.state.inFlight--
 		if committed {
-			r.state.chargeDynamic(r.candidateIDs, r.candidateEpochs, r.selectedID, r.selectedEpoch, r.total, r.bound)
+			r.state.chargeDynamic(r.candidateIDs, r.candidateEpochs, r.selectedID, r.selectedEpoch, r.total, r.weights, r.bound)
 		} else if r.state.inFlight == 0 {
 			r.state.boundCredits(max(r.total, r.state.totalMemberWeight()))
 		}
@@ -818,10 +846,10 @@ func (r *weightedReservation) finish(committed bool) {
 		}
 		return
 	}
-	r.state.adjustPending(r.member, r.total, true)
+	r.state.adjustPending(r.member, r.total, r.weights, true)
 	r.state.inFlight--
 	if committed {
-		r.state.charge(r.member, r.bound)
+		r.state.charge(r.member, r.bound, r.weights)
 	} else if r.state.inFlight == 0 {
 		// A final rollback can remove the offset to already committed credit.
 		r.state.boundCredits(r.total)
@@ -830,10 +858,17 @@ func (r *weightedReservation) finish(committed bool) {
 
 // adjustPending must be called with the selector mutex held. Pending deltas are
 // not clamped, so releasing them cannot lose credit at the compensation bound.
-func (s *weightedPoolState) adjustPending(selected int, total int64, release bool) {
+func reservationWeight(current int64, weights []int64, index int) int64 {
+	if weights != nil {
+		return weights[index]
+	}
+	return current
+}
+
+func (s *weightedPoolState) adjustPending(selected int, total int64, weights []int64, release bool) {
 	for i := range s.members {
 		member := &s.members[i]
-		delta := member.weight
+		delta := reservationWeight(member.weight, weights, i)
 		if i == selected {
 			delta -= total
 		}
@@ -850,13 +885,13 @@ const maxSmoothWeightedCreditRounds int64 = 32
 // boundChargeFits admits the whole sticky delta or none. Both reservation and
 // commit include outstanding deltas: committed credit alone can transiently
 // exceed the cap while successful reservations settle in a different order.
-func (s *weightedPoolState) boundChargeFits(selected int, totalWeight int64) bool {
+func (s *weightedPoolState) boundChargeFits(selected int, totalWeight int64, weights []int64) bool {
 	limit := int64(math.MaxInt64)
 	if totalWeight <= math.MaxInt64/maxSmoothWeightedCreditRounds {
 		limit = totalWeight * maxSmoothWeightedCreditRounds
 	}
 	for i, member := range s.members {
-		delta := member.weight
+		delta := reservationWeight(member.weight, weights, i)
 		if i == selected {
 			delta -= totalWeight
 		}
@@ -869,17 +904,17 @@ func (s *weightedPoolState) boundChargeFits(selected int, totalWeight int64) boo
 	return true
 }
 
-func (s *weightedPoolState) charge(selected int, bound bool) {
+func (s *weightedPoolState) charge(selected int, bound bool, weights []int64) {
 	var totalWeight int64
-	for _, member := range s.members {
-		totalWeight = saturatingAddInt64(totalWeight, member.weight)
+	for i, member := range s.members {
+		totalWeight = saturatingAddInt64(totalWeight, reservationWeight(member.weight, weights, i))
 	}
-	if !bound || s.boundChargeFits(selected, totalWeight) {
+	if !bound || s.boundChargeFits(selected, totalWeight, weights) {
 		// At the cap, forced traffic cannot erase a small peer's earnings.
 		// Pending repayments still count until they actually roll back.
 		for i := range s.members {
 			member := &s.members[i]
-			member.current = saturatingAddInt64(member.current, member.weight)
+			member.current = saturatingAddInt64(member.current, reservationWeight(member.weight, weights, i))
 		}
 		member := &s.members[selected]
 		member.current = saturatingAddInt64(member.current, -totalWeight)

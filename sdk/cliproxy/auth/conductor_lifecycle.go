@@ -345,6 +345,7 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	}
 	m.structuralEpoch.Add(1)
 	m.queueRefreshReschedule(auth.ID)
+	v3State(auth)
 	m.hook.OnAuthRegistered(ctx, auth.Clone())
 	if cooldownStateChanged {
 		m.persistCooldownStates(context.Background())
@@ -473,6 +474,7 @@ func (m *Manager) finishAuthUpdate(ctx context.Context, committed *Auth, persist
 	}
 	m.structuralEpoch.Add(1)
 	m.queueRefreshReschedule(committed.ID)
+	v3State(committed)
 	m.hook.OnAuthUpdated(ctx, committed.Clone())
 	if persistCooldown {
 		m.persistCooldownStates(context.Background())

@@ -363,6 +363,9 @@ func (b *Builder) Build() (*Service, error) {
 			service.reloadConfigFromWatcher()
 		}),
 	)
+	if appliedRoutingState != nil && appliedRoutingState.strategy == "weighted-round-robin" {
+		coreauth.EnableWutaV3(service.usageMgr())
+	}
 	return service, nil
 }
 
